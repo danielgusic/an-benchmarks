@@ -27,8 +27,7 @@
 //!   --fault TARGETS        periodically flip random bits in linear memory, the
 //!                          encoded shadow, and/or the guest stack window
 //!   --fault-seed N         deterministic seed for fault injection
-//!   --fault-period-us N
-//!                          delay between injected bit flips, in microseconds
+//!   --fault-period-fuel N  wasmtime fuel the guest consumes between two bit flips
 //!   --fault-count N        stop the injector after N successful flips
 //!   --fault-final-memory-check
 //!                          also report latent raw/shadow mismatches after the scripted
@@ -38,9 +37,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use fault::{
-    FaultConfig, FaultRuntime, FaultTarget, parse_fault_targets, parse_u64_arg,
-    refresh_initial_fault_regions, refresh_linear_fault_region, refresh_stack_fault_region,
-    start_fault_injector,
+    FaultConfig, FaultInjector, FaultRegions, FaultTarget, parse_fault_targets, parse_u64_arg,
 };
 use sci_rs::{
     SCIMessageType, SCITelegram,
@@ -50,8 +47,7 @@ use sci_rs::{
 // return `wasmtime::Result<T>`, so use wasmtime's `bail!`/`format_err!` there
 // (there is a `From<wasmtime::Error> for anyhow::Error`, but not the reverse).
 use wasmtime::{
-    AsContext, CallHook, Caller, Config, Engine, Linker, Module, ProfilingStrategy, Store, bail,
-    format_err,
+    CallHook, Caller, Config, Engine, Linker, Module, ProfilingStrategy, Store, bail, format_err,
 };
 
 mod fault;
@@ -62,6 +58,8 @@ const DEFAULT_WASM: &str = concat!(
 );
 const CONTROLLER: &str = "IXL"; // the interlocking talking to the point
 const POINT: &str = "P01"; // must match the guest's SELF_ID
+/// Default `--fault-period-fuel`.
+const DEFAULT_FAULT_PERIOD_FUEL: u64 = 10_000_000;
 
 /// Everything the host functions need to share.
 struct HostState {
@@ -109,7 +107,7 @@ fn main() -> Result<()> {
     let mut perfmap = false;
     let mut fault_targets: Option<Vec<FaultTarget>> = None;
     let mut fault_seed = 0u64;
-    let mut fault_period = Duration::from_millis(10);
+    let mut fault_period_fuel = DEFAULT_FAULT_PERIOD_FUEL;
     let mut fault_count: Option<u64> = None;
     let mut fault_final_memory_check = false;
     let mut network_latency: Duration = Duration::ZERO;
@@ -146,16 +144,15 @@ fn main() -> Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("--fault-seed needs a value"))?,
                 )?;
             }
-            "--fault-period-us" => {
-                let micros = parse_u64_arg(
-                    "--fault-period-us",
+            "--fault-period-fuel" => {
+                fault_period_fuel = parse_u64_arg(
+                    "--fault-period-fuel",
                     args.next()
-                        .ok_or_else(|| anyhow::anyhow!("--fault-period-us needs a value"))?,
+                        .ok_or_else(|| anyhow::anyhow!("--fault-period-fuel needs a value"))?,
                 )?;
-                if micros == 0 {
-                    return Err(anyhow::anyhow!("--fault-period-us must be greater than 0"));
+                if fault_period_fuel == 0 {
+                    return Err(anyhow::anyhow!("--fault-period-fuel must be greater than 0"));
                 }
-                fault_period = Duration::from_micros(micros);
             }
             "--fault-count" => {
                 fault_count = Some(parse_u64_arg(
@@ -185,7 +182,7 @@ fn main() -> Result<()> {
                      fault injection:\n\
                        --fault TARGETS        comma-separated: memory,shadow,stack,all\n\
                        --fault-seed N         deterministic RNG seed (default 0)\n\
-                       --fault-period-us N    delay between flips (default 10000)\n\
+                       --fault-period-fuel N  guest fuel between flips (default {DEFAULT_FAULT_PERIOD_FUEL})\n\
                        --fault-count N        stop after N successful flips\n\
                        --fault-final-memory-check\n\
                                              report latent raw/shadow mismatches after the run"
@@ -197,7 +194,7 @@ fn main() -> Result<()> {
     }
 
     let fault_config = fault_targets
-        .map(|targets| FaultConfig::new(targets, fault_seed, fault_period, fault_count));
+        .map(|targets| FaultConfig::new(targets, fault_seed, fault_period_fuel, fault_count));
 
     let mut config = Config::new();
     if an {
@@ -211,6 +208,10 @@ fn main() -> Result<()> {
         // symbolize the JIT-compiled wasm frames in the flamegraph.
         config.profiler(ProfilingStrategy::PerfMap);
     }
+    if fault_config.is_some() {
+        // Flips happen at fuel yields, so only fault campaigns pay for fuel.
+        config.consume_fuel(true);
+    }
 
     println!(
         "host: loading {wasm_path}\nhost: AN-encoding {}{}\n",
@@ -219,10 +220,10 @@ fn main() -> Result<()> {
     );
     if let Some(config) = &fault_config {
         println!(
-            "host: fault injection configured (targets={}, seed={}, period={:?}, count={})\n",
+            "host: fault injection configured (targets={}, seed={}, period={} fuel, count={})\n",
             config.target_list(),
             config.seed,
-            config.period,
+            config.period_fuel,
             config
                 .max_flips
                 .map(|n| n.to_string())
@@ -350,7 +351,6 @@ fn main() -> Result<()> {
         },
     )?;
 
-    let fault_runtime = fault_config.as_ref().map(|_| Arc::new(FaultRuntime::new()));
     let state = match bench {
         Some(n) => HostState {
             inbox: VecDeque::new(),
@@ -392,48 +392,36 @@ fn main() -> Result<()> {
     let memory = instance
         .get_memory(&mut store, "memory")
         .ok_or_else(|| anyhow::anyhow!("guest has no exported memory"))?;
-    let fault_thread = if let (Some(config), Some(runtime)) = (fault_config, fault_runtime.clone())
-    {
-        refresh_initial_fault_regions(&mut store, memory, &runtime);
-        let runtime_for_hook = Arc::clone(&runtime);
-        let memory_for_hook = memory;
-        store.call_hook(move |cx, hook| {
-            match hook {
-                CallHook::CallingHost | CallHook::ReturningFromHost => {
-                    refresh_linear_fault_region(
-                        cx.as_context(),
-                        memory_for_hook,
-                        &runtime_for_hook,
-                    );
-                    refresh_stack_fault_region(cx.as_context(), &runtime_for_hook);
+    let mut injector = match fault_config {
+        Some(config) => {
+            let regions = Arc::new(FaultRegions::default());
+            regions.refresh(&mut store, memory);
+            let hook_regions = Arc::clone(&regions);
+            store.call_hook(move |mut cx, hook| {
+                match hook {
+                    CallHook::CallingHost | CallHook::ReturningFromHost => {
+                        hook_regions.refresh(&mut cx, memory);
+                    }
+                    CallHook::ReturningFromWasm => hook_regions.clear_stack(),
+                    CallHook::CallingWasm => {}
                 }
-                CallHook::ReturningFromWasm => runtime_for_hook.clear_stack(),
-                CallHook::CallingWasm => {}
-            }
-            Ok(())
-        });
-        Some(start_fault_injector(config, runtime))
-    } else {
-        None
+                Ok(())
+            });
+            store.set_fuel(u64::MAX)?;
+            store.fuel_async_yield_interval(Some(config.period_fuel))?;
+            Some(FaultInjector::new(config, regions))
+        }
+        None => None,
     };
     let entry = instance.get_typed_func::<(i32, i32), i32>(&mut store, "main")?;
 
     println!("host: starting guest\n");
     let start = std::time::Instant::now();
-    let result = entry.call(&mut store, (0, 0));
-    let elapsed = start.elapsed();
-    if let Some(runtime) = &fault_runtime {
-        runtime.clear_all();
-        runtime.request_stop();
-    }
-    let fault_stats = match fault_thread {
-        Some(handle) => Some(
-            handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("fault injector thread panicked"))?,
-        ),
-        None => None,
+    let result = match &mut injector {
+        Some(injector) => injector.run(entry.call_async(&mut store, (0, 0))),
+        None => entry.call(&mut store, (0, 0)),
     };
+    let elapsed = start.elapsed();
     let mut final_memory_fault = if final_fault_memory_check {
         match memory.try_data(&store) {
             Ok(_) => None,
@@ -487,10 +475,12 @@ fn main() -> Result<()> {
             );
         }
     }
-    if let Some(stats) = fault_stats {
+    if let Some(injector) = &injector {
         println!(
-            "host: fault injection — {} bit flip(s), {} skipped tick(s)",
-            stats.flips, stats.skipped
+            "host: fault injection — {} bit flip(s), {} skipped yield(s), {} fuel used",
+            injector.stats.flips,
+            injector.stats.skipped,
+            u64::MAX - store.get_fuel()?
         );
     }
     if let Some(err) = exit_error {

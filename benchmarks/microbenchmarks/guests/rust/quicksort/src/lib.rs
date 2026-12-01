@@ -41,6 +41,7 @@ fn sort<T: PartialOrd>(data: &mut [T]) {
     sort(&mut data[b..]);
 }
 
+#[inline]
 fn median_of_3<T: PartialOrd>(data: &[T], a: usize, b: usize, c: usize) -> usize {
     if data[a] < data[b] {
         if data[b] < data[c] {
@@ -61,6 +62,7 @@ fn median_of_3<T: PartialOrd>(data: &[T], a: usize, b: usize, c: usize) -> usize
     }
 }
 
+#[inline]
 fn partition3<T: PartialOrd>(data: &mut [T], p: usize) -> (usize, usize) {
     data.swap(0, p);
     let (mut lt, mut i, mut gt) = (1, 1, data.len());

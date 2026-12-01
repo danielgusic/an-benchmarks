@@ -1,23 +1,24 @@
 use std::{
+    future::Future,
+    pin::pin,
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
-    thread::{self, JoinHandle},
-    time::Duration,
+    task::{Context, Poll, Waker},
 };
 
 use anyhow::Result;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use wasmtime::{AsContext, Memory, Store};
+use wasmtime::{AsContext, AsContextMut, Memory};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FaultConfig {
     pub(crate) targets: Vec<FaultTarget>,
     pub(crate) seed: u64,
-    pub(crate) period: Duration,
+    pub(crate) period_fuel: u64,
     pub(crate) max_flips: Option<u64>,
 }
 
@@ -25,13 +26,13 @@ impl FaultConfig {
     pub(crate) fn new(
         targets: Vec<FaultTarget>,
         seed: u64,
-        period: Duration,
+        period_fuel: u64,
         max_flips: Option<u64>,
     ) -> Self {
         Self {
             targets,
             seed,
-            period,
+            period_fuel,
             max_flips,
         }
     }
@@ -71,25 +72,14 @@ impl FaultTarget {
     }
 }
 
-pub(crate) struct FaultRuntime {
+#[derive(Default)]
+pub(crate) struct FaultRegions {
     memory: FaultRegion,
     shadow: FaultRegion,
     stack: FaultRegion,
-    stop: AtomicBool,
-    flips: AtomicU64,
 }
 
-impl FaultRuntime {
-    pub(crate) fn new() -> Self {
-        Self {
-            memory: FaultRegion::new(),
-            shadow: FaultRegion::new(),
-            stack: FaultRegion::new(),
-            stop: AtomicBool::new(false),
-            flips: AtomicU64::new(0),
-        }
-    }
-
+impl FaultRegions {
     fn region(&self, target: FaultTarget) -> &FaultRegion {
         match target {
             FaultTarget::LinearMemory => &self.memory,
@@ -98,67 +88,45 @@ impl FaultRuntime {
         }
     }
 
-    pub(crate) fn clear_all(&self) {
-        self.memory.clear();
-        self.shadow.clear();
-        self.stack.clear();
+    pub(crate) fn refresh(&self, mut store: impl AsContextMut, memory: Memory) {
+        let store = &mut store.as_context_mut();
+        self.memory
+            .set(memory.data_ptr(&*store) as usize, memory.data_size(&*store));
+        match memory.an_shadow_data_mut_for_test(&mut *store) {
+            Some(shadow) => self.shadow.set(shadow.as_mut_ptr() as usize, shadow.len()),
+            None => self.shadow.clear(),
+        }
+        match store.as_context().wasm_stack_raw_parts_for_test() {
+            Some((base, len)) => self.stack.set(base as usize, len),
+            None => self.stack.clear(),
+        }
     }
 
     pub(crate) fn clear_stack(&self) {
         self.stack.clear();
     }
-
-    pub(crate) fn request_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
 }
 
+#[derive(Default)]
 struct FaultRegion {
-    epoch: AtomicUsize,
     base: AtomicUsize,
     len: AtomicUsize,
 }
 
 impl FaultRegion {
-    fn new() -> Self {
-        Self {
-            epoch: AtomicUsize::new(0),
-            base: AtomicUsize::new(0),
-            len: AtomicUsize::new(0),
-        }
-    }
-
-    fn update(&self, base: *mut u8, len: usize) {
-        self.publish(base as usize, len);
+    fn set(&self, base: usize, len: usize) {
+        self.base.store(base, Ordering::Relaxed);
+        self.len.store(len, Ordering::Relaxed);
     }
 
     fn clear(&self) {
-        self.publish(0, 0);
+        self.set(0, 0);
     }
 
-    fn snapshot(&self) -> Option<(usize, usize)> {
-        let start = self.epoch.load(Ordering::SeqCst);
-        if start % 2 != 0 {
-            return None;
-        }
-        let base = self.base.load(Ordering::SeqCst);
-        let len = self.len.load(Ordering::SeqCst);
-        let end = self.epoch.load(Ordering::SeqCst);
-        if start != end {
-            return None;
-        }
-        if base == 0 || len == 0 {
-            None
-        } else {
-            Some((base, len))
-        }
-    }
-
-    fn publish(&self, base: usize, len: usize) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.base.store(base, Ordering::SeqCst);
-        self.len.store(len, Ordering::SeqCst);
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+    fn get(&self) -> Option<(usize, usize)> {
+        let base = self.base.load(Ordering::Relaxed);
+        let len = self.len.load(Ordering::Relaxed);
+        (base != 0 && len != 0).then_some((base, len))
     }
 }
 
@@ -166,6 +134,63 @@ impl FaultRegion {
 pub(crate) struct FaultStats {
     pub(crate) flips: u64,
     pub(crate) skipped: u64,
+}
+
+pub(crate) struct FaultInjector {
+    config: FaultConfig,
+    regions: Arc<FaultRegions>,
+    rng: ChaCha8Rng,
+    pub(crate) stats: FaultStats,
+}
+
+impl FaultInjector {
+    pub(crate) fn new(config: FaultConfig, regions: Arc<FaultRegions>) -> Self {
+        Self {
+            rng: ChaCha8Rng::seed_from_u64(config.seed),
+            config,
+            regions,
+            stats: FaultStats::default(),
+        }
+    }
+
+    fn tick(&mut self) {
+        if self
+            .config
+            .max_flips
+            .is_some_and(|max| self.stats.flips >= max)
+        {
+            return;
+        }
+        let available: Vec<(usize, usize)> = self
+            .config
+            .targets
+            .iter()
+            .filter_map(|target| self.regions.region(*target).get())
+            .collect();
+        if available.is_empty() {
+            self.stats.skipped += 1;
+            return;
+        }
+        let (base, len) = available[self.rng.gen_range(0..available.len())];
+        let ptr = base.wrapping_add(self.rng.gen_range(0..len)) as *mut u8;
+        let bit = 1u8 << self.rng.gen_range(0..8);
+        unsafe {
+            let old = ptr::read_volatile(ptr);
+            ptr::write_volatile(ptr, old ^ bit);
+        }
+        self.stats.flips += 1;
+    }
+
+    pub(crate) fn run<F: Future>(&mut self, future: F) -> F::Output {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => self.tick(),
+            }
+        }
+    }
 }
 
 pub(crate) fn parse_fault_targets(raw: &str) -> Result<Vec<FaultTarget>> {
@@ -215,88 +240,4 @@ pub(crate) fn parse_u64_arg(flag: &str, raw: String) -> Result<u64> {
         raw.parse::<u64>()
             .map_err(|e| anyhow::anyhow!("{flag} has invalid value {raw:?}: {e}"))
     }
-}
-
-pub(crate) fn refresh_initial_fault_regions<T: 'static>(
-    store: &mut Store<T>,
-    memory: Memory,
-    faults: &FaultRuntime,
-) {
-    refresh_linear_fault_region(store.as_context(), memory, faults);
-    if let Some(shadow) = memory.an_shadow_data_mut_for_test(&mut *store) {
-        faults.shadow.update(shadow.as_mut_ptr(), shadow.len());
-    } else {
-        faults.shadow.clear();
-    }
-    if let Some((base, len)) = store.wasm_stack_raw_parts_for_test() {
-        faults.stack.update(base, len);
-    } else {
-        faults.stack.clear();
-    }
-}
-
-pub(crate) fn refresh_linear_fault_region<T: 'static>(
-    store: wasmtime::StoreContext<'_, T>,
-    memory: Memory,
-    faults: &FaultRuntime,
-) {
-    faults
-        .memory
-        .update(memory.data_ptr(&store), memory.data_size(&store));
-}
-
-pub(crate) fn refresh_stack_fault_region<T: 'static>(
-    store: wasmtime::StoreContext<'_, T>,
-    faults: &FaultRuntime,
-) {
-    if let Some((base, len)) = store.wasm_stack_raw_parts_for_test() {
-        faults.stack.update(base, len);
-    } else {
-        faults.stack.clear();
-    }
-}
-
-pub(crate) fn start_fault_injector(
-    config: FaultConfig,
-    runtime: Arc<FaultRuntime>,
-) -> JoinHandle<FaultStats> {
-    thread::spawn(move || {
-        let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-        let mut stats = FaultStats::default();
-
-        loop {
-            if runtime.stop.load(Ordering::SeqCst) {
-                break;
-            }
-            if config.max_flips.is_some_and(|max| stats.flips >= max) {
-                runtime.request_stop();
-                break;
-            }
-
-            let mut available = Vec::with_capacity(config.targets.len());
-            for target in &config.targets {
-                if let Some((base, len)) = runtime.region(*target).snapshot() {
-                    available.push((*target, base, len));
-                }
-            }
-
-            if available.is_empty() {
-                stats.skipped += 1;
-            } else {
-                let (_, base, len) = available[rng.gen_range(0..available.len())];
-                let ptr = base.wrapping_add(rng.gen_range(0..len)) as *mut u8;
-                let bit = 1u8 << rng.gen_range(0..8);
-                unsafe {
-                    let old = ptr::read_volatile(ptr);
-                    ptr::write_volatile(ptr, old ^ bit);
-                }
-                stats.flips += 1;
-                runtime.flips.store(stats.flips, Ordering::SeqCst);
-            }
-
-            thread::sleep(config.period);
-        }
-
-        stats
-    })
 }

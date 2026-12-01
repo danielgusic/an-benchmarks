@@ -28,14 +28,15 @@ cargo run -- /path/to/other.wasm   # run a different guest
 
 ### Fault injection
 
-The host can start a second thread that periodically flips one random bit in a
-currently available guest-owned region. The RNG is deterministic for a given
-seed, period, target list, and run shape. It uses a seeded ChaCha RNG from the
-`rand` ecosystem.
+The host can periodically flip one random bit in a currently available
+guest-owned region. The period is measured in wasmtime fuel, with `--fault` the
+guest runs with fuel enabled and yields back to the host every
+`--fault-period-fuel` fuel (default 10,000,000, one telegram uses about
+4,100), and the host flips a bit at each yield while the guest is suspended.
 
 ```sh
 cargo run -- --an --fault memory --fault-seed 1 --fault-count 10
-cargo run -- --an --fault shadow --fault-seed 2 --fault-period-us 1000
+cargo run -- --an --fault shadow --fault-seed 2 --fault-period-fuel 100000
 cargo run -- --an --fault stack --fault-seed 3 --bench 1000
 cargo run -- --an --fault all --fault-seed 4 --fault-count 100 --bench 10000
 cargo run -- --an --fault memory --fault-seed 1 --fault-final-memory-check
