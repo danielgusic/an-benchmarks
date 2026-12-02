@@ -63,6 +63,14 @@ const POINT: &str = "P01"; // must match the guest's SELF_ID
 /// Default `--fault-period-fuel`.
 const DEFAULT_FAULT_PERIOD_FUEL: u64 = 10_000_000;
 
+#[repr(u8)]
+enum ExitCode {
+    Ok,
+    OracleError,
+    WasmTrap,
+    AnTrap,
+}
+
 /// Everything the host functions need to share.
 struct HostState {
     /// Telegrams still to be delivered to the guest, in order.
@@ -440,12 +448,14 @@ fn main() -> Result<()> {
         None
     };
     let mut exit_error = None;
+    let mut exit_code = ExitCode::Ok;
     let oracle_error = store.data().oracle_error();
     match result {
         Ok(code) => {
             if let Some(err) = oracle_error {
                 eprintln!("\nhost: ✗ output oracle failed: {err}");
                 exit_error = Some(anyhow::anyhow!(err));
+                exit_code = ExitCode::OracleError;
             } else {
                 println!("\nhost: guest main returned {code} (loop exited on its own?)");
             }
@@ -455,6 +465,7 @@ fn main() -> Result<()> {
                 if let Some(err) = oracle_error {
                     eprintln!("\nhost: ✗ output oracle failed: {err}");
                     exit_error = Some(anyhow::anyhow!(err));
+                    exit_code = ExitCode::OracleError;
                 } else {
                     println!(
                         "\nhost: run complete — {} response(s), {} physical move(s), output oracle passed",
@@ -471,7 +482,14 @@ fn main() -> Result<()> {
             } else {
                 // A real trap (e.g. AN-encoding mismatch). Surface it.
                 eprintln!("\nhost: ✗ guest trapped: {err:?}");
-                exit_error = Some(err.into());
+                // exit_error = Some(err.into());
+                let trap = err.downcast::<wasmtime::Trap>().expect("must be a trap");
+                match trap {
+                    wasmtime::Trap::AnMemoryMismatch
+                    | wasmtime::Trap::AnCodewordInvalid
+                    | wasmtime::Trap::AnI64WidenOverflow => exit_code = ExitCode::AnTrap,
+                    _ => exit_code = ExitCode::WasmTrap,
+                }
             }
         }
     }
@@ -493,7 +511,8 @@ fn main() -> Result<()> {
         );
     }
     if let Some(err) = exit_error {
-        return Err(err);
+        // return Err(err);
+        std::process::exit(exit_code as i32)
     }
 
     Ok(())
