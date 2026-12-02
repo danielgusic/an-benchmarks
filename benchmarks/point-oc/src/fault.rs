@@ -137,7 +137,7 @@ impl FaultRegion {
     fn active(&self) -> bool {
         let base = self.base.load(Ordering::Relaxed);
         let len = self.len.load(Ordering::Relaxed);
-        (base != 0 && len != 0)
+        base != 0 && len != 0
     }
 }
 
@@ -190,6 +190,7 @@ impl FaultInjector {
         }
         // let (base, len) = available[self.rng.gen_range(0..available.len())];
         let selected = available[self.rng.gen_range(0..available.len())];
+        dbg!(selected.name());
         let (base, len) = self
             .regions
             .region(*selected)

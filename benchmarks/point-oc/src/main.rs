@@ -483,12 +483,16 @@ fn main() -> Result<()> {
                 // A real trap (e.g. AN-encoding mismatch). Surface it.
                 eprintln!("\nhost: ✗ guest trapped: {err:?}");
                 // exit_error = Some(err.into());
-                let trap = err.downcast::<wasmtime::Trap>().expect("must be a trap");
-                match trap {
-                    wasmtime::Trap::AnMemoryMismatch
-                    | wasmtime::Trap::AnCodewordInvalid
-                    | wasmtime::Trap::AnI64WidenOverflow => exit_code = ExitCode::AnTrap,
-                    _ => exit_code = ExitCode::WasmTrap,
+                if err.is::<wasmtime::Trap>() {
+                    let trap = err.downcast::<wasmtime::Trap>().expect("must be a trap");
+                    match trap {
+                        wasmtime::Trap::AnMemoryMismatch
+                        | wasmtime::Trap::AnCodewordInvalid
+                        | wasmtime::Trap::AnI64WidenOverflow => exit_code = ExitCode::AnTrap,
+                        _ => exit_code = ExitCode::WasmTrap,
+                    }
+                } else {
+                    exit_code = ExitCode::OracleError;
                 }
             }
         }
@@ -510,10 +514,12 @@ fn main() -> Result<()> {
             u64::MAX - store.get_fuel()?
         );
     }
-    if let Some(err) = exit_error {
-        // return Err(err);
-        std::process::exit(exit_code as i32)
-    }
+    // if let Some(err) = exit_error {
+    //     // return Err(err);
+    //     std::process::exit(exit_code as i32)
+    // }
+
+    std::process::exit(exit_code as i32);
 
     Ok(())
 }
