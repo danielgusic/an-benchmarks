@@ -23,11 +23,13 @@
 //!   --bench N              benchmark mode: cycle the scripted conversation until N
 //!                          telegrams have been served, suppress per-telegram output,
 //!                          and report wall time + telegrams/sec for the guest run
-//!   --network-latency-us N Simulate network latency of N microseconds
+//!   --network-latency-us N simulate network latency of N microseconds
 //!   --fault TARGETS        periodically flip random bits in linear memory, the
 //!                          encoded shadow, and/or the guest stack window
 //!   --fault-seed N         deterministic seed for fault injection
 //!   --fault-period-fuel N  wasmtime fuel the guest consumes between two bit flips
+//!   --randomize-fuel       inject faults not exactly after the given fuel, but at the
+//!                          latest.
 //!   --fault-count N        stop the injector after N successful flips
 //!   --fault-final-memory-check
 //!                          also report latent raw/shadow mismatches after the scripted
@@ -108,6 +110,7 @@ fn main() -> Result<()> {
     let mut fault_targets: Option<Vec<FaultTarget>> = None;
     let mut fault_seed = 0u64;
     let mut fault_period_fuel = DEFAULT_FAULT_PERIOD_FUEL;
+    let mut randomize_fuel = false;
     let mut fault_count: Option<u64> = None;
     let mut fault_final_memory_check = false;
     let mut network_latency: Duration = Duration::ZERO;
@@ -151,9 +154,12 @@ fn main() -> Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("--fault-period-fuel needs a value"))?,
                 )?;
                 if fault_period_fuel == 0 {
-                    return Err(anyhow::anyhow!("--fault-period-fuel must be greater than 0"));
+                    return Err(anyhow::anyhow!(
+                        "--fault-period-fuel must be greater than 0"
+                    ));
                 }
             }
+            "--randomize-fuel" => randomize_fuel = true,
             "--fault-count" => {
                 fault_count = Some(parse_u64_arg(
                     "--fault-count",
@@ -193,6 +199,9 @@ fn main() -> Result<()> {
         }
     }
 
+    if randomize_fuel {
+        fault_period_fuel = rand::random::<u64>() % fault_period_fuel;
+    }
     let fault_config = fault_targets
         .map(|targets| FaultConfig::new(targets, fault_seed, fault_period_fuel, fault_count));
 
@@ -395,12 +404,12 @@ fn main() -> Result<()> {
     let mut injector = match fault_config {
         Some(config) => {
             let regions = Arc::new(FaultRegions::default());
-            regions.refresh(&mut store, memory);
+            regions.refresh(&mut store, memory, module.text());
             let hook_regions = Arc::clone(&regions);
             store.call_hook(move |mut cx, hook| {
                 match hook {
                     CallHook::CallingHost | CallHook::ReturningFromHost => {
-                        hook_regions.refresh(&mut cx, memory);
+                        hook_regions.refresh(&mut cx, memory, module.text());
                     }
                     CallHook::ReturningFromWasm => hook_regions.clear_stack(),
                     CallHook::CallingWasm => {}

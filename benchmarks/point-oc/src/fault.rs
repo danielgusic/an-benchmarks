@@ -60,6 +60,7 @@ pub(crate) enum FaultTarget {
     LinearMemory,
     EncodedShadow,
     GuestStack,
+    Code,
 }
 
 impl FaultTarget {
@@ -68,6 +69,7 @@ impl FaultTarget {
             FaultTarget::LinearMemory => "memory",
             FaultTarget::EncodedShadow => "shadow",
             FaultTarget::GuestStack => "stack",
+            FaultTarget::Code => "code",
         }
     }
 }
@@ -77,6 +79,7 @@ pub(crate) struct FaultRegions {
     memory: FaultRegion,
     shadow: FaultRegion,
     stack: FaultRegion,
+    code: FaultRegion,
 }
 
 impl FaultRegions {
@@ -85,13 +88,15 @@ impl FaultRegions {
             FaultTarget::LinearMemory => &self.memory,
             FaultTarget::EncodedShadow => &self.shadow,
             FaultTarget::GuestStack => &self.stack,
+            FaultTarget::Code => &self.code,
         }
     }
 
-    pub(crate) fn refresh(&self, mut store: impl AsContextMut, memory: Memory) {
+    pub(crate) fn refresh(&self, mut store: impl AsContextMut, memory: Memory, text: &[u8]) {
         let store = &mut store.as_context_mut();
         self.memory
             .set(memory.data_ptr(&*store) as usize, memory.data_size(&*store));
+        self.code.set(text.as_ptr() as usize, text.len());
         match memory.an_shadow_data_mut_for_test(&mut *store) {
             Some(shadow) => self.shadow.set(shadow.as_mut_ptr() as usize, shadow.len()),
             None => self.shadow.clear(),
@@ -128,6 +133,12 @@ impl FaultRegion {
         let len = self.len.load(Ordering::Relaxed);
         (base != 0 && len != 0).then_some((base, len))
     }
+
+    fn active(&self) -> bool {
+        let base = self.base.load(Ordering::Relaxed);
+        let len = self.len.load(Ordering::Relaxed);
+        (base != 0 && len != 0)
+    }
 }
 
 #[derive(Default)]
@@ -161,22 +172,40 @@ impl FaultInjector {
         {
             return;
         }
-        let available: Vec<(usize, usize)> = self
+        let available: Vec<&FaultTarget> = self
             .config
             .targets
             .iter()
-            .filter_map(|target| self.regions.region(*target).get())
+            .filter(|target| self.regions.region(**target).active())
             .collect();
+        // let available: Vec<(usize, usize)> = self
+        //     .config
+        //     .targets
+        //     .iter()
+        //     .filter_map(|target| self.regions.region(*target).get())
+        //     .collect();
         if available.is_empty() {
             self.stats.skipped += 1;
             return;
         }
-        let (base, len) = available[self.rng.gen_range(0..available.len())];
+        // let (base, len) = available[self.rng.gen_range(0..available.len())];
+        let selected = available[self.rng.gen_range(0..available.len())];
+        let (base, len) = self
+            .regions
+            .region(*selected)
+            .get()
+            .expect("region must be active");
         let ptr = base.wrapping_add(self.rng.gen_range(0..len)) as *mut u8;
         let bit = 1u8 << self.rng.gen_range(0..8);
-        unsafe {
-            let old = ptr::read_volatile(ptr);
-            ptr::write_volatile(ptr, old ^ bit);
+        if matches!(selected, FaultTarget::Code) {
+            unsafe {
+                flip_code(ptr as usize, bit).unwrap();
+            }
+        } else {
+            unsafe {
+                let old = ptr::read_volatile(ptr);
+                ptr::write_volatile(ptr, old ^ bit);
+            }
         }
         self.stats.flips += 1;
     }
@@ -202,6 +231,7 @@ pub(crate) fn parse_fault_targets(raw: &str) -> Result<Vec<FaultTarget>> {
                 push_fault_target(&mut targets, FaultTarget::LinearMemory);
                 push_fault_target(&mut targets, FaultTarget::EncodedShadow);
                 push_fault_target(&mut targets, FaultTarget::GuestStack);
+                push_fault_target(&mut targets, FaultTarget::Code);
             }
             "mem" | "memory" | "linear" | "linear-memory" => {
                 push_fault_target(&mut targets, FaultTarget::LinearMemory);
@@ -211,6 +241,9 @@ pub(crate) fn parse_fault_targets(raw: &str) -> Result<Vec<FaultTarget>> {
             }
             "stack" | "guest-stack" | "wasm-stack" => {
                 push_fault_target(&mut targets, FaultTarget::GuestStack);
+            }
+            "code" | "guest-code" => {
+                push_fault_target(&mut targets, FaultTarget::Code);
             }
             "" => {}
             other => {
@@ -241,3 +274,33 @@ pub(crate) fn parse_u64_arg(flag: &str, raw: String) -> Result<u64> {
             .map_err(|e| anyhow::anyhow!("{flag} has invalid value {raw:?}: {e}"))
     }
 }
+
+pub unsafe fn flip_data(addr: usize, bit: u8) {
+    let ptr = addr as *mut u8;
+    unsafe { ptr.write_volatile(ptr.read_volatile() ^ (1 << bit)) };
+}
+
+pub unsafe fn flip_code(addr: usize, bit: u8) -> Result<()> {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let base = (addr & !(page - 1)) as *mut libc::c_void;
+    if unsafe { libc::mprotect(base, page, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+        panic!("mprotect(RW) failed: {}", std::io::Error::last_os_error());
+    }
+    unsafe { flip_data(addr, bit) };
+    if unsafe { libc::mprotect(base, page, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+        panic!("mprotect(RX) failed: {}", std::io::Error::last_os_error());
+    }
+    unsafe { flush_icache(addr, 1) };
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn flush_icache(addr: usize, len: usize) {
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+    }
+    unsafe { sys_icache_invalidate(addr as *mut libc::c_void, len) }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn flush_icache(_addr: usize, _len: usize) {}

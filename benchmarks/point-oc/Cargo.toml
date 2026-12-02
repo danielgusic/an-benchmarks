@@ -9,6 +9,7 @@ sci-rs = { git = "https://github.com/ctiedt/rasta-rs", version = "0.1.0" }
 anyhow = "1"
 rand = "0.8"
 rand_chacha = "0.3"
+libc = "0.2.191"
 
 # Keep this crate out of the wasmtime fork's workspace.
 [workspace]
